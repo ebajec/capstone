@@ -29,8 +29,11 @@ namespace ecc::detail
     consteval void warn_slow_hamming_code<false>() {}
 } // ecc::detail namespace
 
-// ---------------------------------------------------------------------------------
-// ECC interface
+// =================================================================================
+//                                  ECC Interface
+// =================================================================================
+
+// ECC Interface
 struct IErrorCorrectingCode
 {
     // Useful function for counting num of encoded/decoded bits given an input size
@@ -53,9 +56,11 @@ struct IErrorCorrectingCode
     virtual void encode(uint8_t* out, size_t count, const uint8_t* in) const = 0;
     virtual void decode(uint8_t* out, size_t count, const uint8_t* in) const = 0;
 };
-// ---------------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------------
+// =================================================================================
+//                                  Repetition Code
+// =================================================================================
+
 // Repetition codes repeat each input bit three times, then decode each triple by majority.
 // Original:  1   0   1
 // Encoded:  111 000 111
@@ -65,7 +70,7 @@ template<size_t R = 3>
     requires (R > 0 && R <= sizeof(uint64_t))
 struct RepetitionCode final : public IErrorCorrectingCode
 {
-    static constexpr uint8_t rep_mask = (1u << R) - 1u;
+    static constexpr uint8_t rep_mask = (1u << R) - 1u; // R = 3; rep_mask = 0b111
 
     // For repetition codes, the number of encoded and decoded bits its scaled by num_repetitions
     constexpr size_t num_encoded_bits(size_t count) const override { return count * R; }
@@ -118,9 +123,11 @@ struct RepetitionCode final : public IErrorCorrectingCode
 private:
     using PackedWord = std::conditional_t<(R <= sizeof(uint32_t)), uint32_t, uint64_t>;
 };
-// ---------------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------------
+// =================================================================================
+//                                  Hamming Code
+// =================================================================================
+
 // Hamming code: https://en.wikipedia.org/wiki/Hamming_code
 // Needs data and parity bits satisfying: 2^p >= d + p + 1
 // Parity bits are placed in positions which are powers of 2 (i.e. 1, 2, 4, 8, etc.)
@@ -159,7 +166,7 @@ struct HammingCode final : public IErrorCorrectingCode
         const size_t block_count = count / (InputBytes * 8);
         constexpr uint64_t data_mask = (uint64_t{1} << D) - 1;
 
-        if constexpr (FitsPackedBlock)
+        if constexpr (AvailFastCodec)
         {
             for(size_t block = 0; block < block_count; block++) // Iterate one block at a time
             {
@@ -235,7 +242,7 @@ struct HammingCode final : public IErrorCorrectingCode
         size_t output_byte = 0;
         constexpr uint64_t codeword_mask = (uint64_t{1} << E) - 1;
 
-        if constexpr (FitsPackedBlock)
+        if constexpr (AvailFastCodec)
         {
             const size_t block_count = count / (OutputBytes * 8);
 
@@ -309,7 +316,7 @@ struct HammingCode final : public IErrorCorrectingCode
 private:
     using PackedWord = std::conditional_t<(OutputBytes <= sizeof(uint32_t)), uint32_t, uint64_t>;
 
-    static constexpr bool FitsPackedBlock = [] {
+    static constexpr bool AvailFastCodec = [] {
         constexpr bool fits_packed_block = OutputBytes <= sizeof(PackedWord);
         ecc::detail::warn_slow_hamming_code<fits_packed_block>(); // Warn against slow hamming codes
         return fits_packed_block;
@@ -399,22 +406,23 @@ private:
         return out;
     }
 };
-// ---------------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------------
-// BCH code:
-// struct BCHCode final : public IErrorCorrectingCode
-// {
-//     static constexpr size_t q = 2;
-//     static constexpr size_t
-//
-//     constexpr size_t num_encoded_bits(size_t count) const override;
-//     constexpr size_t num_decoded_bits(size_t count) const override;
-//     constexpr const char* name() const override { return "BCH"; }
-//
-//     void encode(uint8_t* out, size_t count, const uint8_t* in) const override;
-//     void decode(uint8_t* out, size_t count, const uint8_t* in) const override;
-// };
+// =================================================================================
+//                                  BCH Code
+// =================================================================================
+
+// BCH code: https://en.wikipedia.org/wiki/BCH_code
+struct BCHCode final : public IErrorCorrectingCode
+{
+    static constexpr size_t q = 2;
+
+    constexpr size_t num_encoded_bits(size_t count) const override;
+    constexpr size_t num_decoded_bits(size_t count) const override;
+    constexpr const char* name() const override { return "BCH"; }
+
+    void encode(uint8_t* out, size_t count, const uint8_t* in) const override;
+    void decode(uint8_t* out, size_t count, const uint8_t* in) const override;
+};
 // ---------------------------------------------------------------------------------
 
 #endif

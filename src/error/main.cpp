@@ -44,7 +44,7 @@ int main(int argc, char** argv)
     printf("Input: %zu bytes (%zu bits)\n", input_byte_count, input_bit_count);
 
     bool all_match = true;
-    for(;;)
+    for(size_t i{0}; i++ < 1'000; )
     {
         for(const auto& [codec, error_stride] : eccs)
         {
