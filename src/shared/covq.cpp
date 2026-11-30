@@ -6,8 +6,9 @@
 #define ZERO_PROB_THRESHOLD 1e-14
 
 static void split_heuristic_rec(
-	Eigen::Ref<Eigen::MatrixXd> X,
-	Eigen::Ref<Eigen::MatrixXd> out,
+	Eigen::Ref<Eigen::MatrixXf> X,
+	Eigen::MatrixXf &Xc,
+	Eigen::Ref<Eigen::MatrixXf> out,
 	unsigned K, unsigned *idx, int depth)
 {
 	Eigen::Index n = X.cols();
@@ -15,7 +16,7 @@ static void split_heuristic_rec(
 	if (!n)
 		return;
 
-    Eigen::VectorXd mu = X.rowwise().mean();
+    Eigen::VectorXf mu = X.rowwise().mean();
 
 	const uint32_t leaf_depth = std::bit_width(K) - 1;
 
@@ -29,11 +30,11 @@ static void split_heuristic_rec(
 		return;
 	}
 
-    Eigen::MatrixXd Xc = X.colwise() - mu;
+    Xc = X.colwise() - mu;
 
-	Eigen::MatrixXd A = Xc * Xc.transpose();
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(A);
-    Eigen::VectorXd u = es.eigenvectors().col(X.rows() - 1);   // largest eigenvalue
+	Eigen::MatrixXf A = Xc * Xc.transpose();
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(A);
+    Eigen::VectorXf u = es.eigenvectors().col(X.rows() - 1);   // largest eigenvalue
 	
 	// canonicalize u so that largest compoenent is always positive
 	Eigen::Index k;
@@ -46,8 +47,7 @@ static void split_heuristic_rec(
 		return;
 	}
 
-	Eigen::VectorXd proj = Xc.transpose() * u;
-	Xc.resize(0,0);
+	Eigen::VectorXf proj = Xc.transpose() * u;
 
 	Eigen::Index i = 0;
 	Eigen::Index j = n - 1;
@@ -69,33 +69,35 @@ static void split_heuristic_rec(
         return;
 	}
 
-	Eigen::Ref<Eigen::MatrixXd> left = X.leftCols(i);
-	Eigen::Ref<Eigen::MatrixXd> right = X.rightCols(n - i);
+	Eigen::Ref<Eigen::MatrixXf> left = X.leftCols(i);
+	Eigen::Ref<Eigen::MatrixXf> right = X.rightCols(n - i);
 
-	split_heuristic_rec(left, out, K, idx, depth + 1);
-	split_heuristic_rec(right, out, K, idx, depth + 1);
+	split_heuristic_rec(left, Xc, out, K, idx, depth + 1);
+	split_heuristic_rec(right, Xc, out, K, idx, depth + 1);
 }
 
-static Eigen::MatrixXd split_heuristic_internal(Eigen::MatrixXd &X, unsigned K)
+static Eigen::MatrixXf split_heuristic_internal(Eigen::MatrixXf &X, unsigned K)
 {
 	int dims = X.rows();
-	Eigen::MatrixXd out = Eigen::MatrixXd(dims, K); 
+	Eigen::MatrixXf out = Eigen::MatrixXf(dims, K); 
 
 	int depth = 0;
 
 	unsigned idx = 0;
-	split_heuristic_rec(X, out, K, &idx, depth);
 
+	// temporary object to avoid frequent reallocation
+	Eigen::MatrixXf Xc;
+	split_heuristic_rec(X, Xc, out, K, &idx, depth);
 	return out;
 }
 
-static Eigen::MatrixXd split_heuristic(
-	const Eigen::MatrixXd& X,
+static Eigen::MatrixXf split_heuristic(
+	const Eigen::MatrixXf& X,
 	int N
 )
 {
 	// gets rearranged in place
-	Eigen::MatrixXd X2 = X;
+	Eigen::MatrixXf X2 = X;
 	return split_heuristic_internal(X2, N);
 }
 
@@ -109,8 +111,8 @@ constexpr uint32_t bits_to_base_3(uint32_t w, int k)
 }
 
 COVQTrainingContext *COVQTrainingContext::create(
-	const Eigen::MatrixXd& X,
-	const Eigen::MatrixXd &P
+	const Eigen::MatrixXf& X,
+	const Eigen::MatrixXf &P
 )
 {
 	uint32_t count = X.cols();
@@ -130,8 +132,9 @@ COVQTrainingContext *COVQTrainingContext::create(
 		.output_index_mapping = N == M ? nullptr : &bits_to_base_3,
 
 		.P = P,
-		.E = Eigen::MatrixXd::Zero(dim, M), 
-		.v = Eigen::VectorXd::Zero(M), 
+		.Y = Eigen::MatrixXf::Zero(dim, N),
+		.E = Eigen::MatrixXf::Zero(dim, M), 
+		.v = Eigen::VectorXf::Zero(M), 
 
 		.probs = Eigen::MatrixXd::Zero(1, M),
 
@@ -141,15 +144,15 @@ COVQTrainingContext *COVQTrainingContext::create(
 		.mapping = std::vector<uint32_t>(count, 0),
 	};
 
-	Eigen::MatrixXd init = split_heuristic(X, M); 
+	Eigen::MatrixXf init = split_heuristic(X, M); 
 
-	Eigen::VectorXd d = Eigen::VectorXd::Zero(M);
+	Eigen::VectorXf d = Eigen::VectorXf::Zero(M);
 	for (Eigen::Index idx = 0; idx < X.cols(); ++idx) {
 		d.noalias() = (init.colwise() - X.col(idx)).colwise().squaredNorm(); 
 		uint32_t argmin = 0;
 		d.minCoeff(&argmin);
 		ctx->probs(0, argmin) += 1;
-		ctx->centroids.col(argmin) += X.col(idx);
+		ctx->centroids.col(argmin) += X.col(idx).cast<double>();
 	}
 
 	const double p_x = 1.0/(double)X.cols();
@@ -164,7 +167,7 @@ COVQTrainingContext *COVQTrainingContext::create(
 
 // @param X - (dim , count) input dataset
 // @param P - (N , N) channel transition probabilities; P(i, j) = p(j|i)
-void COVQTrainingContext::train(const Eigen::MatrixXd& X, bool log)
+void COVQTrainingContext::train(const Eigen::MatrixXf& X, bool log)
 {
 #undef EIGEN_USE_AVX512_GEMM_KERNELS
 #define EIGEN_USE_AVX512_GEMM_KERNELS 1
@@ -174,21 +177,21 @@ void COVQTrainingContext::train(const Eigen::MatrixXd& X, bool log)
 	TIMER_BEGIN(TrainingIteration);
 #endif
 
-	Eigen::MatrixXd Y_old = Y;
+	Eigen::MatrixXf Y_old = Y;
 
 	Y.setZero();
-	Y.noalias() = centroids * P;
+	Y.noalias() = centroids.cast<float>() * P;
 
 	uint32_t num_nonzero_prob = 0;
 
 	for (uint32_t j = 0; j < N; ++j) {
-		double prob_j = (probs * P.col(j))(0,0);
+		double prob_j = (probs * P.col(j).cast<double>())(0,0);
 
 		// TODO: Ignore when probability is near zero
 		if (fabs(prob_j) < ZERO_PROB_THRESHOLD) {
 			Y.col(j) = Y_old.col(j);
 		} else {
-			Y.col(j) /= prob_j;
+			Y.col(j) /= (float)prob_j;
 			++num_nonzero_prob;
 		}
 	}
@@ -203,23 +206,32 @@ void COVQTrainingContext::train(const Eigen::MatrixXd& X, bool log)
 	TIMER_BEGIN(Centroids);
 #endif
 
+	constexpr uint32_t chunk_size = 256;
+	const uint32_t num_chunks = (count + chunk_size - 1) / chunk_size;
+
 	double d_sum = 0;
 	#pragma omp parallel reduction(+:d_sum)
 	{
-		Eigen::VectorXd d_tls = Eigen::VectorXd::Zero(M);
-
-		double d_expected_tls = 0;
+		Eigen::MatrixXf D_tls(M, chunk_size);
 
 		#pragma omp for schedule(dynamic)
-		for (uint32_t c = 0; c < count; ++c) {
-			uint32_t argmin = 0;
+		for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
+			const uint32_t start = chunk * chunk_size;
+			const uint32_t n = std::min(chunk_size, count - start);
+			const Eigen::Ref<const Eigen::MatrixXf> X_chunk = X.middleCols(start, n);
 
-			d_tls.noalias() = v - 2.0 * (E.transpose() * X.col(c));
-			double d = d_tls.minCoeff(&argmin);
-			uint32_t idx = argmin;
+			auto D_chunk = D_tls.leftCols(n);
 
-			d_sum += d + X.col(c).squaredNorm();
-			mapping[c] = idx;
+			D_chunk.noalias() = -2.0f * (E.transpose() * X_chunk);
+			D_chunk.colwise() += v;
+
+			for (uint32_t c = 0; c < n; ++c) {
+				Eigen::Index argmin = 0;
+				const float d = D_chunk.col(c).minCoeff(&argmin);
+
+				mapping[start + c] = (uint32_t)argmin;
+				d_sum += (double)d + (double)X_chunk.col(c).squaredNorm();
+			}
 		}
 	}
 
@@ -242,7 +254,7 @@ void COVQTrainingContext::train(const Eigen::MatrixXd& X, bool log)
 	for (uint32_t c = 0; c < count; ++c) {
 		uint32_t idx = mapping[c];
 		probs(0, idx) += 1.0;
-		centroids.col(idx).noalias() += X.col(c);
+		centroids.col(idx) += X.col(c).cast<double>();
 	}
 
 	const double p_x = 1.0 / X.cols(); 
@@ -268,12 +280,12 @@ static void covq_init_encoder(COVQCodec *codec)
 			++nb_nonzero;
 	}
 
-	Eigen::MatrixXd E = codec->codebook * codec->P.transpose();
-	Eigen::VectorXd v = codec->P * codec->codebook.colwise().squaredNorm().transpose();
+	Eigen::MatrixXf E = codec->codebook * codec->P.transpose();
+	Eigen::VectorXf v = codec->P * codec->codebook.colwise().squaredNorm().transpose();
 
 	std::vector<uint32_t> index_map (nb_nonzero);
-	Eigen::MatrixXd E_out(codec->dim, nb_nonzero);
-	Eigen::VectorXd v_out(nb_nonzero);
+	Eigen::MatrixXf E_out(codec->dim, nb_nonzero);
+	Eigen::VectorXf v_out(nb_nonzero);
 
 	for (uint32_t i = 0, idx = 0; i < codec->M; ++i) {
 		if (codec->probs(0, i) > 0.0) {

@@ -39,7 +39,7 @@ static ev2::ImageFormat channels_to_format(int ch)
 }
 
 // @param k - number of codeword bits
-static Eigen::MatrixXd bsc_matrix(uint32_t k, double eps)
+static Eigen::MatrixXf bsc_matrix(uint32_t k, double eps)
 {
 	uint32_t N = 1 << k;
 	Eigen::MatrixXd P (N, N);
@@ -60,10 +60,11 @@ static Eigen::MatrixXd bsc_matrix(uint32_t k, double eps)
 		}
 	}
 
-	return P;
+	// built in double so rows still sum to 1 after rounding to float
+	return P.cast<float>();
 }
 
-static Eigen::MatrixXd nec_matrix(int k, double eps1, double eps2)
+static Eigen::MatrixXf nec_matrix(int k, double eps1, double eps2)
 {
 	uint32_t N = 1;
 	for (int i = 0; i < k; ++i)
@@ -101,7 +102,7 @@ static Eigen::MatrixXd nec_matrix(int k, double eps1, double eps2)
 		test(i) = sum;
 	}
 
-	return P;
+	return P.cast<float>();
 }
 
 static int load_image(const char *path, Image *out, int out_ch)
@@ -125,7 +126,7 @@ static int load_image(const char *path, Image *out, int out_ch)
 	return -1;
 }
 
-static Eigen::MatrixXd images_to_matrix(std::span<const Image> images)
+static Eigen::MatrixXf images_to_matrix(std::span<const Image> images)
 {
 	constexpr int dim = 3;
 	size_t num_pix = 0;
@@ -135,7 +136,7 @@ static Eigen::MatrixXd images_to_matrix(std::span<const Image> images)
 		assert(img.ch == 4);
 	}
 
-	Eigen::MatrixXd X (dim, num_pix);
+	Eigen::MatrixXf X (dim, num_pix);
 
 	size_t idx = 0;
 	for (const Image &img : images) {
@@ -149,10 +150,10 @@ static Eigen::MatrixXd images_to_matrix(std::span<const Image> images)
 			// uses 8x more memory than what's needed...
 			//
 			// TODO: training can take a uint8 matrix? 
-			X.col(idx) = Eigen::Vector3d(
-				double(ptr[0])/255.0, 
-				double(ptr[1])/255.0,
-				double(ptr[2])/255.0
+			X.col(idx) = Eigen::Vector3f(
+				float(ptr[0])/255.0f, 
+				float(ptr[1])/255.0f,
+				float(ptr[2])/255.0f
 			); 
 
 			ptr += 4;
@@ -164,7 +165,7 @@ static Eigen::MatrixXd images_to_matrix(std::span<const Image> images)
 
 // @brief pack (ch, n) data into rgba8 (first 4 rows), mapping v -> v * scale + offset
 // before clamping to [0, 1]
-static void eigen_to_rgba8(const Eigen::MatrixXd &data, uint32_t *out,
+static void eigen_to_rgba8(const Eigen::MatrixXf &data, uint32_t *out,
 	double scale = 1.0, double offset = 0.0)
 {
 	const std::decay_t<decltype(data)>::Scalar *p = data.data();
@@ -184,7 +185,7 @@ static void eigen_to_rgba8(const Eigen::MatrixXd &data, uint32_t *out,
 
 // @brief pack (dim, n) data into tightly packed unorm16 (dim values per column),
 // mapping v -> v * scale + offset before clamping to [0, 1]
-static void eigen_to_unorm16(const Eigen::MatrixXd &data, uint16_t *out,
+static void eigen_to_unorm16(const Eigen::MatrixXf &data, uint16_t *out,
 	double scale = 1.0, double offset = 0.0)
 {
 	const std::decay_t<decltype(data)>::Scalar *p = data.data();
@@ -228,7 +229,7 @@ struct COVQParams
 	double eps;
 };
 
-static Eigen::MatrixXd transition_matrix(const COVQParams &params)
+static Eigen::MatrixXf transition_matrix(const COVQParams &params)
 {
 	return bsc_matrix(params.nb_bits, params.eps);
 	//return nec_matrix(params.nb_bits, params.eps, 0.5*params.eps);
@@ -241,27 +242,170 @@ struct PCAPlotter
 		float var;
 		double min;
 		double max;
-		std::vector<float> data; 
 
+		// histogram at the initial (finest) resolution
+		std::vector<uint32_t> counts;
+		uint64_t total = 0;
+
+		// pdf at the displayed resolution, downsampled from `counts`
 		std::vector<double> xs;
 		std::vector<double> pdf;
 		double pdf_max = 0;
+		// bin count last passed to set_nbins
+		uint32_t requested_nbins = 0;
 
+		// @param nbins - rounded to the nearest bin count that evenly
+		// divides counts.size()
 		void set_nbins(uint32_t nbins);
-		void plot(const char *name, int nbins);
+		void plot(const char *name, uint32_t nbins);
 	};
 
 	// distributions along each princial component
 	std::vector<Distribution> dists;
-	int hist_bin_count = 256;
 
-	PCAPlotter(const Eigen::MatrixXd &data);
+	// resolution of the initial histograms
+	uint32_t nbins;
+	// displayable bin counts (divisors of nbins), ascending
+	std::vector<uint32_t> display_bin_counts;
+	// index into display_bin_counts
+	int display_idx;
+
+	PCAPlotter(const Eigen::MatrixXf &data, uint32_t nbins);
 	void plot(const char *name);
 };
 
-// Renders the training dataset as a point cloud, colored by the partition each
-// point is currently encoded to. Points of dimension `dim` are mapped into the
-// display cube with `basis` (only the first 3 components are shown).
+PCAPlotter::PCAPlotter(const Eigen::MatrixXf &data, uint32_t in_nbins)
+	: nbins(std::max(in_nbins, 1U))
+{
+	const int dims = data.rows(); 
+	const int num_points = data.cols();
+
+	const int old_nb_threads = Eigen::nbThreads();
+
+	Eigen::setNbThreads(std::thread::hardware_concurrency());
+
+	Eigen::VectorXf mu = data.rowwise().mean();
+	Eigen::MatrixXf Xc = data.colwise() - mu;
+	Eigen::MatrixXf K = Xc * Xc.transpose();
+
+	Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(K);
+	Eigen::MatrixXf T = es.eigenvectors().rowwise().reverse();
+
+	const Eigen::VectorXf pc_mu = T.transpose() * mu;
+	const Eigen::VectorXf pc_var = num_points > 0
+		? Eigen::VectorXf(es.eigenvalues().reverse() / (double)num_points)
+		: Eigen::VectorXf::Zero(dims);
+
+	const Eigen::MatrixXf Y = T.transpose() * Xc;
+
+	Eigen::VectorXf min = num_points > 0 ? Eigen::VectorXf(Y.rowwise().minCoeff())
+		: Eigen::VectorXf::Zero(dims);
+	Eigen::VectorXf max = num_points > 0 ? Eigen::VectorXf(Y.rowwise().maxCoeff())
+		: Eigen::VectorXf::Zero(dims);
+
+	Eigen::setNbThreads(old_nb_threads);
+
+	dists.resize(dims);
+
+	#pragma omp parallel for
+	for (int j = 0; j < dims; ++j) {
+		Distribution d = {
+			.mu = (float)pc_mu(j),
+			.var = (float)pc_var(j),
+			.min = min(j),
+			.max = max(j) > min(j) ? max(j) : min(j) + 1.0,
+			.counts = std::vector<uint32_t>(nbins, 0),
+			.total = (uint64_t)num_points,
+		};
+
+		// histogram
+		const float inv_w = (float)nbins / (d.max - d.min);
+		const float *ptr = &Y(j,0);
+		for (int i = 0; i < num_points; ++i) {
+			uint32_t k = std::min((uint32_t)((*(ptr++) - d.min) * inv_w),
+				nbins - 1);
+			++d.counts[k];
+		}
+
+		dists[j] = std::move(d);
+	}
+
+	for (uint32_t n = 1; n <= nbins; ++n) {
+		if (nbins % n == 0)
+			display_bin_counts.push_back(n);
+	}
+	display_idx = (int)display_bin_counts.size() - 1;
+}
+
+void PCAPlotter::Distribution::set_nbins(uint32_t nbins)
+{
+	requested_nbins = nbins;
+
+	// round to the nearest divisor of the initial resolution
+	const uint32_t n = (uint32_t)counts.size();
+	const uint32_t target = std::clamp(nbins, 1U, n);
+	nbins = 1;
+	for (uint32_t d = 1; d <= n; ++d) {
+		if (n % d != 0)
+			continue;
+		uint32_t dist = d > target ? d - target : target - d;
+		uint32_t best = nbins > target ? nbins - target : target - nbins;
+		if (dist <= best)
+			nbins = d;
+	}
+
+	const uint32_t factor = (uint32_t)counts.size() / nbins;
+	const double w = (max - min) / nbins;
+	const double px = total > 0 ? 1.0/(w*(double)total) : 0.0;
+
+	xs.resize(nbins);
+	pdf.resize(nbins);
+	pdf_max = 0;
+
+	for (uint32_t k = 0; k < nbins; ++k) {
+		uint64_t c = 0;
+		for (uint32_t i = 0; i < factor; ++i)
+			c += counts[k * factor + i];
+
+		xs[k] = min + (k + 0.5) * w;
+		pdf[k] = (double)c * px;
+		pdf_max = std::max(pdf[k], pdf_max);
+	}
+}
+
+void PCAPlotter::plot(const char *name)
+{
+	const uint32_t display_bins = display_bin_counts[display_idx];
+
+	char fmt[32];
+	snprintf(fmt, sizeof(fmt), "%u", display_bins);
+	ImGui::SliderInt("Histogram Bins", &display_idx, 0,
+		(int)display_bin_counts.size() - 1, fmt, ImGuiSliderFlags_AlwaysClamp);
+
+	if (ImPlot::BeginPlot(name, ImVec2(-1,0))) {
+		ImPlot::SetupAxes(nullptr, nullptr,
+                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+
+		for (int i = 0; i < dists.size(); ++i) {
+			char buf[100];
+			snprintf(buf, sizeof(buf), "Axis%i", i);
+			dists[i].plot(buf, display_bins);
+		}
+		ImPlot::EndPlot();
+	}
+}
+
+void PCAPlotter::Distribution::plot(const char *name, uint32_t nbins)
+{
+	if (nbins != requested_nbins)
+		set_nbins(nbins);
+
+	int count = (int)pdf.size();
+
+	ImPlot::PlotBars(name, xs.data(), pdf.data(), count, (max - min)/count);
+}
+
+
 struct COVQTrainingVisualization
 {
 	// NOTE: must match point_viz.glsl
@@ -347,7 +491,7 @@ struct COVQTrainingVisualization
 
 	// @param data - (dim, count) dataset the trainer is run on
 	// @param scale, offset - display mapping, v -> v * scale + offset
-	static COVQTrainingVisualization *create(const Eigen::MatrixXd &data,
+	static COVQTrainingVisualization *create(const Eigen::MatrixXf &data,
 		double scale = 1.0, double offset = 0.0);
 	~COVQTrainingVisualization();
 
@@ -366,7 +510,7 @@ struct COVQTrainingVisualization
 	uint32_t num_drawn_points() const;
 };
 
-COVQTrainingVisualization *COVQTrainingVisualization::create(const Eigen::MatrixXd &data,
+COVQTrainingVisualization *COVQTrainingVisualization::create(const Eigen::MatrixXf &data,
 	double scale, double offset)
 {
 	TIMER_BEGIN(VisualizationCreate);
@@ -414,116 +558,11 @@ COVQTrainingVisualization *COVQTrainingVisualization::create(const Eigen::Matrix
 
 	gpu_buffer_zero(viz->rd.codewords, codewords_size);
 
-	viz->pca_plotter = std::make_unique<PCAPlotter>(data);
+	viz->pca_plotter = std::make_unique<PCAPlotter>(data, 256);
 
 	TIMER_END(VisualizationCreate);
 
 	return viz;
-}
-
-PCAPlotter::PCAPlotter(const Eigen::MatrixXd &data)
-{
-	const int dims = data.rows(); 
-	const int num_points = data.cols();
-
-	Eigen::VectorXd mu = data.rowwise().mean();
-	Eigen::MatrixXd Xc = data.colwise() - mu;
-	Eigen::MatrixXd K = Xc * Xc.transpose();
-
-	Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(K);
-	Eigen::MatrixXd T = es.eigenvectors().rowwise().reverse();
-
-	for (int i = 0; i < dims; ++i) {
-		dists.emplace_back(Distribution{
-			.mu = (float)mu(i, 0),
-			.var = (float)K(i, i),
-			.data  = std::vector<float>(num_points)
-		});
-	}
-
-	Xc = T.transpose() * Xc;
-
-	Eigen::VectorXd max = Eigen::VectorXd::Constant(dims, DBL_MIN);
-	Eigen::VectorXd min = Eigen::VectorXd::Constant(dims, DBL_MAX);
-
-	for (int i = 0; i < num_points; ++i) {
-		Eigen::Ref<Eigen::VectorXd> col = Xc.col(i);
-		for (int j = 0; j < dims; ++j) {
-	  		float x = col(j);
-			dists[j].data[i] = x; 
-		}
-		min = min.cwiseMin(col);
-		max = max.cwiseMax(col);
-	}
-	for (int j = 0; j < dims; ++j) {
-		dists[j].min = min(j);
-		dists[j].max = max(j);
-	}
-}
-
-void PCAPlotter::Distribution::set_nbins(uint32_t nbins)
-{
-	pdf.clear();
-	pdf.resize(nbins, 0);
-
-	pdf_max = 0;
-
-	double w = (max - min) / nbins;
-
-	xs = std::vector<double>(nbins);
-	for (uint32_t i = 0; i < nbins; ++i) {
-		xs[i] = min + (i + 0.5) * w;
-	}
-
-	const double px = 1.0/(w*(double)data.size());
-
-	for (size_t i = 0; i < data.size(); ++i) {
-		uint32_t k = std::clamp(static_cast<uint32_t>(
-			(float)nbins * (data[i] - min) / (max - min)
-		), 0U, (uint32_t)(pdf.size() - 1));
-		pdf[k] += px;
-
-		pdf_max = std::max(pdf[k], pdf_max);
-	}
-}
-
-void PCAPlotter::plot(const char *name)
-{
-	if (ImGui::SliderInt("Histogram Bins", &hist_bin_count, 1, 256)) {
-		hist_bin_count = std::max(hist_bin_count, 1); 
-	}
-
-	if (ImPlot::BeginPlot(name, ImVec2(-1,0))) {
-		double min = DBL_MAX, max = DBL_MIN, pdf_max = DBL_MIN;
-		for (int i = 0; i < dists.size(); ++i) {
-			min = std::min(dists[i].min, min);
-			max = std::max(dists[i].max, max);
-			pdf_max = std::max(dists[i].pdf_max, pdf_max);
-		}
-
-		ImPlot::SetupAxes(nullptr, nullptr,
-                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
-
-		for (int i = 0; i < dists.size(); ++i) {
-			char buf[100];
-			snprintf(buf, sizeof(buf), "Axis%i", i);
-			dists[i].plot(buf, hist_bin_count);
-		}
-		ImPlot::EndPlot();
-	}
-}
-void PCAPlotter::Distribution::plot(const char *name, int nbins)
-{
-	if (nbins != pdf.size())
-		set_nbins(nbins);
-
-	ImPlotSpec spec;
-	spec.Offset = (int)0;
-	spec.Flags = ImPlotCond_Always;
-
-	int count = (int)pdf.size();
-
-	ImPlot::PlotBars(name, xs.data(), pdf.data(), count, (max - min)/count);
 }
 
 COVQTrainingVisualization::~COVQTrainingVisualization()
@@ -1129,12 +1168,12 @@ struct COVQTrainingApp
 
 	// (3, count) dataset built from all of the images
 #ifdef USE_COVQ_DCT_CODEC
-	Eigen::MatrixXd X[64];
-	std::function<Eigen::MatrixXd(uint8_t k)> matrix_generator;
+	Eigen::MatrixXf X[64];
+	std::function<Eigen::MatrixXf(uint8_t k)> matrix_generator;
 #else
 	// channel matrix used for the next training iteration; guarded by `sync`
-	Eigen::MatrixXd P;
-	Eigen::MatrixXd X;
+	Eigen::MatrixXf P;
+	Eigen::MatrixXf X;
 #endif
 
 	// replaced under `training_sync`
@@ -1246,11 +1285,13 @@ int COVQTrainingApp::reset_quantizer()
 
 	{
 		std::unique_lock<std::mutex> lock(training_sync);
+		TIMER_BEGIN(CreateQuantizer);
 #ifdef USE_COVQ_DCT_CODEC
 		trainer.reset(COVQDCTCodecTrainer::create(X, bit_table, matrix_generator));
 #else
 		trainer.reset(COVQTrainingContext::create(X, P));
 #endif
+		TIMER_END(CreateQuantizer);
 		// so the apple folks can be compatible without a big fat annoying mutex
 		std::atomic_store(&avail_codec, std::shared_ptr<IBlockImageCodec>{});
 		desired_its.store(0);
@@ -1269,7 +1310,7 @@ int COVQTrainingApp::reset_quantizer()
 #ifdef USE_COVQ_DCT_CODEC
 // @brief create a visualization of RGB values in a DCT bin
 static COVQTrainingVisualization *create_dct_bin_visualization(
-	int bin, const Eigen::MatrixXd &data)
+	int bin, const Eigen::MatrixXf &data)
 {
 	double scale, offset;
 
@@ -1335,7 +1376,7 @@ void COVQTrainingApp::training_thread_func()
 #ifdef USE_COVQ_DCT_CODEC
 				for (int i = 0; i < 64; ++i) {
 					if (trainer->ctx[i])
-						trainer->ctx[i]->P = matrix_generator(trainer->ctx[i]->word_length);
+						trainer->ctx[i]->P = matrix_generator(trainer->ctx[i]->in_word_length());
 				}
 #else
 				trainer->P = this->P;
@@ -1387,8 +1428,10 @@ int COVQTrainingApp::initialize(const COVQParams &in_params,
 	matrix_generator = [eps = covq_params.eps](uint8_t k) {
 		return bsc_matrix(k, eps);
 	};
+	TIMER_BEGIN(DataGeneration)
 	int result = COVQDCTCodecTrainer::generate_data(in_params.dim, 
 												 (uint32_t)in_images.size(), in_images.data(), X);
+	TIMER_END(DataGeneration)
 
 	if (result < 0)
 		return result;
@@ -1403,7 +1446,7 @@ int COVQTrainingApp::initialize(const COVQParams &in_params,
 
 	reset_quantizer();
 
-	set_visualization_enabled(true);
+	//set_visualization_enabled(true);
 
 	test_instances.push_back(std::make_unique<TestInstance>("Baseline",
 		TestCodecParams{.type = TEST_CODEC_UNIFORM_DCT}));

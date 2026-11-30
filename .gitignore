@@ -15,6 +15,7 @@ perf.*
 install/
 build/
 log/
+data/
 
 
 

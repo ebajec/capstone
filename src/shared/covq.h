@@ -3,18 +3,21 @@
 
 #include <Eigen/Dense>
 
+#include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cfloat>
 #include <mutex>
 #include <functional>
+#include <vector>
 
 struct COVQEncoder
 {
 	// For mapping inputs to sent indices, but only for
 	// partitions with nonzero probability
 	
-	Eigen::MatrixXd E; // (dim x M)
-	Eigen::VectorXd v; // (M x 1)
+	Eigen::MatrixXf E; // (dim x M)
+	Eigen::VectorXf v; // (M x 1)
 
 	// Maps indices of E and v to an index to send over the channel
 	std::vector<uint32_t> index_map; 
@@ -27,12 +30,20 @@ struct COVQCodec
 	uint32_t M; // channel input alphabet size
 	uint32_t word_length;
 
-	Eigen::MatrixXd codebook;
+	constexpr uint32_t in_word_length() const {
+		return std::bit_width(M - 1);
+	}
+	constexpr uint32_t out_word_length() const {
+		return std::bit_width(N - 1);
+	}
+
+	Eigen::MatrixXf codebook;
+	// accumulators stay in double; see COVQTrainingContext
 	Eigen::MatrixXd centroids;
 	Eigen::MatrixXd probs;
 
 	// channel matrix
-	Eigen::MatrixXd P;
+	Eigen::MatrixXf P;
 
 	COVQEncoder encoder;
 };
@@ -46,16 +57,25 @@ struct COVQTrainingContext
 
 	uint32_t word_length;
 
+	constexpr uint32_t in_word_length() const {
+		return std::bit_width(M - 1);
+	}
+	constexpr uint32_t out_word_length() const {
+		return std::bit_width(N - 1);
+	}
+
 	// map an encoder index to the uncorrupted output.
 	// used for a channel with erasures, where the encoder
 	// codebook differs in size from the decoder one
 	uint32_t (*output_index_mapping)(uint32_t w, int word_length) = nullptr;
 
-	Eigen::MatrixXd P;
-	Eigen::MatrixXd Y;
-	Eigen::MatrixXd E;
-	Eigen::VectorXd v;
+	Eigen::MatrixXf P;
+	Eigen::MatrixXf Y;
+	Eigen::MatrixXf E;
+	Eigen::VectorXf v;
 
+	// Sums over the whole dataset, so these stay in double to avoid
+	// losing precision as they accumulate.
 	Eigen::MatrixXd probs;
 	Eigen::MatrixXd centroids;
 
@@ -68,17 +88,17 @@ struct COVQTrainingContext
 	std::atomic_uint64_t epoch;
 
 	static COVQTrainingContext *create(
-		const Eigen::MatrixXd& X,
-		const Eigen::MatrixXd &P
+		const Eigen::MatrixXf& X,
+		const Eigen::MatrixXf &P
 	);
 
-	void train(const Eigen::MatrixXd& X, bool log = true);
+	void train(const Eigen::MatrixXf& X, bool log = true);
 	COVQCodec *create_codec();
 };
 
 static constexpr uint32_t covq_index_mapping(const COVQTrainingContext &ctx, uint32_t i)
 {
-	return ctx.output_index_mapping ? ctx.output_index_mapping(i, ctx.word_length) : i;
+	return ctx.output_index_mapping ? ctx.output_index_mapping(i, ctx.in_word_length()) : i;
 }
 
 extern size_t covq_serialized_size(const COVQCodec &codec);

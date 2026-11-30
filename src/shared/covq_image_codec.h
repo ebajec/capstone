@@ -64,19 +64,19 @@ struct COVQDCTCodecTrainer
 	// transition matrix with k bits
 	// @param bit_table - bit allocation table
 	static COVQDCTCodecTrainer *create(
-		const Eigen::MatrixXd X[64],
+		const Eigen::MatrixXf X[64],
 		const uint8_t bit_table[64],
-		const std::function<Eigen::MatrixXd(int k/*bits*/)> matrix_generator
+		const std::function<Eigen::MatrixXf(int k/*bits*/)> matrix_generator
 	);
 
-	void train(const Eigen::MatrixXd X[64]);
+	void train(const Eigen::MatrixXf X[64]);
 	std::unique_ptr<COVQDCTCodec> create_codec(const char *name);
 
 	static int generate_data(
 		int dim,
 		uint32_t count,
 		const Image *images,
-		Eigen::MatrixXd X[64]
+		Eigen::MatrixXf X[64]
 	);
 };
 
